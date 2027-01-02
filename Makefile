@@ -13,5 +13,9 @@ $(EXECUTABLE): $(OBJECTS)
 .cc.o:
 	$(CC) $(CFLAGS) $< -o $@
 
+check: shmringbuffer.hh test_ring_ops.cc
+	$(CC) -O2 -Wall -Wextra test_ring_ops.cc -o test_ring_ops $(LDFLAGS) -lrt
+	./test_ring_ops
+
 clean:
-	rm -f $(OBJECTS) $(EXECUTABLE)
+	rm -f $(OBJECTS) $(EXECUTABLE) test_ring_ops
