@@ -124,11 +124,24 @@ private:
             _mtx.unlock();
         }
     
+        void short_read_lock() {
+            _mtx.lock();
+            if (_nwrite || _nwrite_waiters) {
+                _nread_waiters++;
+                do _rcond.wait(_mtx);
+                while (_nwrite || _nwrite_waiters);
+                _nread_waiters--;
+            }
+        }
+
+        void short_read_unlock() {
+            _mtx.unlock();
+        }
+
         void read_unlock() {
             _mtx.lock();
-            _nread--;
-            if (_nwrite_waiters)
-                _wcond.broadcast();
+            if (--_nread == 0 && _nwrite_waiters)
+                _wcond.signal();
             _mtx.unlock();
         }
     
@@ -141,14 +154,12 @@ private:
                 _nwrite_waiters--;
             }
             _nwrite++;
-            _mtx.unlock();
         }
     
         void write_unlock() {
-            _mtx.lock();
             _nwrite--;
             if (_nwrite_waiters)
-                _wcond.broadcast();
+                _wcond.signal();
             else if (_nread_waiters)
                 _rcond.broadcast();
             _mtx.unlock();
@@ -179,6 +190,11 @@ private:
     ShmRingBuffer(const ShmRingBuffer<T> &);
     ShmRingBuffer<T>& operator=(const ShmRingBuffer<T>&);
 
+    static inline int next_index(int idx, size_t cap) {
+        size_t next = static_cast<size_t>(idx) + 1;
+        return static_cast<int>(next == cap ? 0 : next);
+    }
+
     bool init(size_t cap, bool master, const char * path);
 };
 
@@ -188,9 +204,9 @@ ShmRingBuffer<T>::capacity() const
     assert(_hdr != NULL);
 
     size_t cap = 0;
-    _lock->read_lock();
+    _lock->short_read_lock();
     cap = _hdr->_capacity;
-    _lock->read_unlock();
+    _lock->short_read_unlock();
     return cap;
 }
 
@@ -200,9 +216,9 @@ ShmRingBuffer<T>::begin() const
     assert(_hdr != NULL);
 
     size_t idx = 0;
-    _lock->read_lock();
+    _lock->short_read_lock();
     idx = _hdr->_begin;
-    _lock->read_unlock();
+    _lock->short_read_unlock();
     return idx;
 }
 
@@ -212,9 +228,9 @@ ShmRingBuffer<T>::end() const
     assert(_hdr != NULL);
 
     size_t idx = 0;
-    _lock->read_lock();
+    _lock->short_read_lock();
     idx = _hdr->_end;
-    _lock->read_unlock();
+    _lock->short_read_unlock();
     return idx;
 }
 
@@ -277,10 +293,13 @@ ShmRingBuffer<T>::push_back(const T& e)
     assert(_v != NULL);
 
     _lock->write_lock();
-    memcpy(_v + _hdr->_end, &e, sizeof(e));
-    _hdr->_end = (_hdr->_end + 1) % _hdr->_capacity; // make sure index is in range [0..._capacity)
-    if (_hdr->_end == _hdr->_begin) // buffer is full, advance begin index, too
-        _hdr->_begin = (_hdr->_begin + 1) % _hdr->_capacity;
+    const size_t cap = _hdr->_capacity;
+    int end = _hdr->_end;
+    memcpy(_v + end, &e, sizeof(e));
+    end = next_index(end, cap); // make sure index is in range [0..._capacity)
+    _hdr->_end = end;
+    if (end == _hdr->_begin) // buffer is full, advance begin index, too
+        _hdr->_begin = next_index(end, cap);
     _lock->write_unlock();
 }
 
@@ -292,9 +311,10 @@ ShmRingBuffer<T>::dump_front()
 
     T ret;
     _lock->write_lock();
-    if (_hdr->_begin != _hdr->_end) {
-        ret = *(_v + _hdr->_begin);
-        _hdr->_begin = (_hdr->_begin + 1) % _hdr->_capacity;
+    const int begin = _hdr->_begin;
+    if (begin != _hdr->_end) {
+        ret = *(_v + begin);
+        _hdr->_begin = next_index(begin, _hdr->_capacity);
     }
     _lock->write_unlock();
     return ret;
@@ -307,13 +327,33 @@ ShmRingBuffer<T>::unparse() const {
 
     string ret;
     _lock->read_lock();
-    if (_hdr->_begin == _hdr->_end) {
+    const size_t begin = static_cast<size_t>(_hdr->_begin);
+    const size_t end = static_cast<size_t>(_hdr->_end);
+    if (begin == end) {
         _lock->read_unlock();
-        return string();
+        return ret;
     }
 
-    for (int i = _hdr->_begin; i != _hdr->_end; i = (i+1) % _hdr->_capacity) {
-        ret += string((_v + i)->unparse()) + "\n"; // Suppose T has a unparse() member function
+    const size_t cap = _hdr->_capacity;
+    const size_t count = (begin < end) ? (end - begin) : (cap - begin + end);
+    const string first((_v + begin)->unparse()); // Suppose T has a unparse() member function
+    const size_t per_elem = first.size() + 1;
+    if (per_elem > 0 && count <= static_cast<size_t>(-1) / per_elem)
+        ret.reserve(count * per_elem);
+    ret.append(first);
+    ret.push_back('\n');
+
+    size_t lo = begin + 1;
+    size_t hi = (begin < end) ? end : cap;
+    for (;;) {
+        for (size_t i = lo; i < hi; ++i) {
+            ret.append((_v + i)->unparse());
+            ret.push_back('\n');
+        }
+        if (hi == end)
+            break;
+        lo = 0;
+        hi = end;
     }
     _lock->read_unlock();
     return ret;
